@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Confession Collector — Mini Game</title>
+<style>
+  html,body{height:100%;margin:0;background:#0b1220;color:#e6eef8;font-family:Inter, system-ui, sans-serif}
+  #gameWrap{max-width:900px;margin:18px auto;padding:12px}
+  header{display:flex;justify-content:space-between;align-items:center;gap:12px}
+  h1{font-size:18px;margin:0}
+  #canvas{background:linear-gradient(#071026,#07172b);display:block;border-radius:10px;box-shadow:0 10px 30px rgba(2,6,23,0.7)}
+  .hud{display:flex;gap:12px;align-items:center;margin-top:8px}
+  .pill{background:rgba(255,255,255,0.04);padding:8px 10px;border-radius:8px;font-size:14px}
+  .center{display:flex;align-items:center;gap:8px}
+  button{background:#7c5cff;border:0;padding:8px 10px;border-radius:8px;color:white;cursor:pointer}
+  footer{margin-top:12px;color:#9aa4b2;font-size:13px;text-align:center}
+  @media (max-width:520px){#canvas{width:100%;height:380px}}
+</style>
+</head>
+<body>
+<div id="gameWrap">
+  <header>
+    <div><h1>Confession Collector</h1><div style="color:#9aa4b2;font-size:13px">Collect confessions. Avoid exposure drones.</div></div>
+    <div class="center"><button id="startBtn">Start / Restart</button></div>
+  </header>
+
+  <canvas id="canvas" width="800" height="480"></canvas>
+
+  <div class="hud">
+    <div class="pill">Score: <span id="score">0</span></div>
+    <div class="pill">Lives: <span id="lives">3</span></div>
+    <div class="pill">Level: <span id="level">1</span></div>
+    <div style="flex:1"></div>
+    <div class="pill">Highscore: <span id="high">0</span></div>
+  </div>
+
+  <footer>
+    Controls: ← → to move, ↑ or Space to jump. Press Start to play. Game stores highscore in your browser.
+  </footer>
+</div>
+
+<script>
+/*
+  Confession Collector
+  Single-file HTML5 Canvas mini-platformer.
+  - Move left/right, jump
+  - Collect "notes" (confessions) for points
+  - Avoid drones (lose life on collision)
+  - Levels increase difficulty
+  - Highscore saved in localStorage
+*/
+
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const startBtn = document.getElementById('startBtn');
+const scoreEl = document.getElementById('score');
+const livesEl = document.getElementById('lives');
+const levelEl = document.getElementById('level');
+const highEl = document.getElementById('high');
+
+let W = canvas.width, H = canvas.height;
+let keys = {};
+let game = null;
+
+// Simple utility
+const rnd = (a,b) => Math.random()*(b-a)+a;
+const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+
+/* ---- Game Entities ---- */
+class Player {
+  constructor(x,y){
+    this.x = x; this.y = y;
+    this.w = 36; this.h = 48;
+    this.vx = 0; this.vy = 0;
+    this.onGround = false;
+    this.color = '#ffd166';
+  }
+  update(dt, level){
+    const accel = 1400;
+    const maxSpeed = 260;
+    if(keys.left) this.vx -= accel*dt;
+    if(keys.right) this.vx += accel*dt;
+    this.vx = clamp(this.vx, -maxSpeed, maxSpeed);
+
+    // friction
+    if(!keys.left && !keys.right) this.vx *= 0.88;
+
+    // gravity
+    this.vy += 2200*dt;
+    // input jump
+    if((keys.up || keys.space) && this.onGround){
+      this.vy = -640;
+      this.onGround = false;
+    }
+
+    // simple physics
+    this.x += this.vx*dt;
+    this.y += this.vy*dt;
+
+    // world bounds
+    if(this.x < 0) this.x = 0, this.vx=0;
+    if(this.x + this.w > level.width) this.x = level.width - this.w, this.vx=0;
+    if(this.y > level.height + 200){ // fall off
+      this.respawn(level);
+    }
+
+    // platform collisions
+    this.onGround = false;
+    for(const p of level.platforms){
+      // AABB collision simple
+      if(this.x + this.w > p.x && this.x < p.x + p.w){
+        const py = p.y;
+        if(this.y + this.h > py && this.y + this.h - this.vy*dt <= py){
+          // landed on platform
+          this.y = py - this.h;
+          this.vy = 0;
+          this.onGround = true;
+        }
+      }
+    }
+  }
+  draw(ctx){
+    ctx.fillStyle = this.color;
+    ctx.fillRect(this.x, this.y, this.w, this.h);
+    // face
+    ctx.fillStyle = '#2b2b2b';
+    ctx.fillRect(this.x+8, this.y+12, 6,6);
+    ctx.fillRect(this.x+22, this.y+12, 6,6);
+  }
+  respawn(level){
+    this.x = level.spawn.x; this.y = level.spawn.y;
+    this.vx = 0; this.vy = 0;
+  }
+  getBox(){ return {x:this.x,y:this.y,w:this.w,h:this.h} }
+}
+
+class Platform {
+  constructor(x,y,w){ this.x=x;this.y=y;this.w=w;this.h=14; this.color='#123'; }
+  draw(ctx){ ctx.fillStyle=this.color; ctx.fillRect(this.x,this.y,this.w,this.h); }
+}
+
+class Note { // confession item
+  constructor(x,y){
+    this.x=x; this.y=y; this.r=12; this.col='#7c5cff';
+    this.collected=false;
+  }
+  draw(ctx){
+    if(this.collected) return;
+    ctx.fillStyle=this.col;
+    ctx.beginPath();
+    ctx.ellipse(this.x,this.y,this.r,this.r*0.75,0,0,Math.PI*2);
+    ctx.fill();
+    ctx.fillStyle='white';
+    ctx.fillRect(this.x-6,this.y-4,12,6);
+  }
+  getBox(){ return {x:this.x-this.r,y:this.y-this.r,w:this.r*2,h:this.r*2} }
+}
+
+class Drone { // enemy
+  constructor(x,y,dir,speed){
+    this.x=x;this.y=y;this.w=36;this.h=18;this.dir=dir;this.speed=speed;this.col='#ff6b6b';
+    this.osc = rnd(0,Math.PI*2);
+  }
+  update(dt, level){
+    this.x += this.dir*this.speed*dt;
+    // bounce on boundaries or platforms edges
+    if(this.x < 0 || this.x + this.w > level.width) this.dir*=-1;
+    // small bobbing
+    this.y += Math.sin((Date.now()/400)+this.osc)*0.2;
+  }
+  draw(ctx){
+    ctx.fillStyle=this.col;
+    ctx.fillRect(this.x,this.y,this.w,this.h);
+    ctx.fillStyle='#200';
+    ctx.fillRect(this.x+6,this.y-6,6,6); // eye
+  }
+  getBox(){ return {x:this.x,y:this.y,w:this.w,h:this.h} }
+}
+
+/* ---- Level ---- */
+class Level {
+  constructor(n){
+    this.num = n;
+    this.width = W;
+    this.height = H;
+    this.platforms = [];
+    this.notes = [];
+    this.drones = [];
+    this.spawn = {x:60,y:360};
+    this.make();
+  }
+  make(){
+    // base ground
+    this.platforms = [];
+    this.platforms.push(new Platform(0, H-40, this.width));
+
+    // add some floating platforms
+    const rows = 3 + Math.min(2, this.num);
+    for(let r=0;r<rows;r++){
+      const y = H-140 - r*80;
+      const count = 3;
+      for(let i=0;i<count;i++){
+        const w = rnd(90,200);
+        const x = rnd(40, this.width - w - 40);
+        this.platforms.push(new Platform(x,y,w));
+      }
+    }
+    // place notes - number increases with level
+    this.notes = [];
+    const noteCount = 4 + this.num;
+    for(let i=0;i<noteCount;i++){
+      // pick a platform to place on
+      const p = this.platforms[Math.floor(rnd(0,this.platforms.length))];
+      const nx = clamp(rnd(p.x+20, p.x + p.w - 20), 20, this.width-20);
+      const ny = p.y - 20;
+      this.notes.push(new Note(nx, ny));
+    }
+    // drones
+    this.drones = [];
+    const droneCount = Math.min(6, Math.floor(this.num/1.0) + 1);
+    for(let i=0;i<droneCount;i++){
+      const x = rnd(100, this.width-100);
+      const p = this.platforms[Math.floor(rnd(0,this.platforms.length))];
+      const y = p.y - 28;
+      const dir = Math.random()>0.5?1:-1;
+      const speed = rnd(60, 120) + this.num*8;
+      this.drones.push(new Drone(x,y,dir,speed));
+    }
+  }
+  draw(ctx){
+    // background decor
+    // platforms
+    for(const p of this.platforms) p.draw(ctx);
+    // notes
+    for(const n of this.notes) n.draw(ctx);
+    // drones
+    for(const d of this.drones) d.draw(ctx);
+  }
+}
+
+/* ---- Game State / Loop ---- */
+class Game {
+  constructor(){
+    this.levelNum = 1;
+    this.score = 0;
+    this.lives = 3;
+    this.high = parseInt(localStorage.getItem('cc_high')||'0',10);
+    this.player = new Player(60, 320);
+    this.level = new Level(this.levelNum);
+    this.paused = false;
+    this.gameover = false;
+    this.lastTime = null;
+  }
+  start(){
+    this.score = 0; this.lives = 3; this.levelNum = 1; this.gameover=false;
+    this.player = new Player(60,320);
+    this.level = new Level(this.levelNum);
+    this.updateHUD();
+    this.lastTime = performance.now();
+    requestAnimationFrame(this.loop.bind(this));
+  }
+  loop(t){
+    if(this.gameover) return;
+    const dt = Math.min(0.032, (t - (this.lastTime||t))/1000);
+    this.lastTime = t;
+    this.update(dt);
+    this.render();
+    requestAnimationFrame(this.loop.bind(this));
+  }
+  update(dt){
+    // update entities
+    this.player.update(dt, this.level);
+    for(const d of this.level.drones) d.update(dt, this.level);
+
+    // check note collisions
+    for(const n of this.level.notes){
+      if(n.collected) continue;
+      if(aabbIntersect(this.player.getBox(), n.getBox())){
+        n.collected = true;
+        this.score += 10 + this.levelNum*2;
+        // small reward: bounce player
+        this.player.vy = -220;
+        this.updateHUD();
+      }
+    }
+    // check drone collisions
+    for(const d of this.level.drones){
+      if(aabbIntersect(this.player.getBox(), d.getBox())){
+        this.onPlayerHit();
+        break;
+      }
+    }
+    // check level clear
+    const allCollected = this.level.notes.every(n=>n.collected);
+    if(allCollected){
+      this.nextLevel();
+    }
+  }
+  onPlayerHit(){
+    this.lives -= 1;
+    if(this.lives <= 0){
+      this.endGame();
+    }else{
+      // respawn
+      this.player.respawn(this.level);
+      // small invincibility not implemented (simple)
+    }
+    this.updateHUD();
+  }
+  nextLevel(){
+    this.levelNum += 1;
+    this.player.respawn(this.level);
+    this.level = new Level(this.levelNum);
+    // small score bonus
+    this.score += 50 * this.levelNum;
+    this.updateHUD();
+  }
+  endGame(){
+    this.gameover = true;
+    // check highscore
+    if(this.score > this.high){
+      this.high = this.score;
+      localStorage.setItem('cc_high', String(this.high));
+      highEl.textContent = this.high;
+      setTimeout(()=> alert('Game Over — NEW HIGHSCORE: ' + this.score), 50);
+    }else{
+      setTimeout(()=> alert('Game Over — Score: ' + this.score), 50);
+    }
+    // allow restart
+  }
+  updateHUD(){
+    scoreEl.textContent = this.score;
+    livesEl.textContent = this.lives;
+    levelEl.textContent = this.levelNum;
+    highEl.textContent = this.high;
+  }
+  render(){
+    // clear
+    ctx.clearRect(0,0,W,H);
+    // parallax sky
+    const g = ctx.createLinearGradient(0,0,0,H);
+    g.addColorStop(0,'#07203a'); g.addColorStop(1,'#071726');
+    ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+
+    // level draw
+    this.level.draw(ctx);
+
+    // player draw
+    this.player.draw(ctx);
+
+    // HUD overlays (optional)
+    // draw notes icon count
+    // draw drones a little shadow
+    for(const d of this.level.drones){
+      ctx.fillStyle = 'rgba(0,0,0,0.18)';
+      ctx.fillRect(d.x, d.y + d.h - 4, d.w, 6);
+    }
+
+    // player shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.18)';
+    ctx.fillRect(this.player.x+6, this.player.y + this.player.h - 6, this.player.w-12, 6);
+  }
+}
+
+/* ---- Helpers ---- */
+function aabbIntersect(a,b){
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+/* ---- Input ---- */
+window.addEventListener('keydown', e=>{
+  if(e.key === 'ArrowLeft' || e.key === 'a') keys.left = true;
+  if(e.key === 'ArrowRight' || e.key === 'd') keys.right = true;
+  if(e.key === 'ArrowUp' || e.key === 'w') keys.up = true;
+  if(e.code === 'Space') keys.space = true;
+});
+window.addEventListener('keyup', e=>{
+  if(e.key === 'ArrowLeft' || e.key === 'a') keys.left = false;
+  if(e.key === 'ArrowRight' || e.key === 'd') keys.right = false;
+  if(e.key === 'ArrowUp' || e.key === 'w') keys.up = false;
+  if(e.code === 'Space') keys.space = false;
+});
+
+/* ---- Init / Start ---- */
+function resetCanvasSize(){
+  // keep internal resolution consistent but scale canvas style responsively
+  const rect = canvas.getBoundingClientRect();
+  // do not change internal W/H; keep 800x480 for gameplay but scale via CSS if needed
+}
+let G = new Game();
+highEl.textContent = G.high;
+scoreEl.textContent = G.score;
+livesEl.textContent = G.lives;
+levelEl.textContent = G.levelNum;
+
+startBtn.addEventListener('click', ()=>{
+  G = new Game();
+  G.start();
+});
+
+/* Auto-start on first load? no — wait for Start button.
+   But initialize a demo frame so canvas isn't empty */
+(function demoFrame(){
+  const g = new Game();
+  g.render();
+})();
+</script>
+</body>
+  </html>
